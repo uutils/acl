@@ -229,7 +229,7 @@ fn calc_mask(acl: &[Entry]) -> u16 {
 fn fix_mask(acl: &mut Vec<Entry>, explicit: bool, no_mask: bool, recalculate: bool) {
     let named = acl.iter().any(|e| matches!(e.tag, ACL_USER | ACL_GROUP));
     let has_mask = acl.iter().any(|e| e.tag == ACL_MASK);
-    if (named && !explicit && !no_mask) || (recalculate && (named || has_mask)) {
+    if (named || has_mask) && (recalculate || (!explicit && !no_mask)) {
         set_mask(acl, calc_mask(acl));
     } else if named && !has_mask {
         // -n: a new mask starts from the permissions of the owning group
@@ -253,14 +253,16 @@ fn set_mask(acl: &mut Vec<Entry>, perm: u16) {
     }
 }
 
+/// One action of the command line; they are applied in the order given
+enum Op {
+    Modify(Spec),
+    Remove(Spec),
+    RemoveAll,
+    RemoveDefault,
+}
+
 struct Options {
-    modify: Vec<Spec>,
-    remove: Vec<Spec>,
-    /// -m and -x specifications in the order they were given
-    ops: Vec<(bool, usize)>,
-    remove_all: bool,
-    remove_default: bool,
-    default: bool,
+    ops: Vec<Op>,
     no_mask: bool,
     mask: bool,
 }
@@ -308,41 +310,40 @@ fn process(path: &str, opts: &Options, strict: bool) -> Result<(), String> {
     let mut access = original_access.clone();
     let mut default = original_default.clone();
 
-    if opts.remove_all {
-        // only the owner, group and other entries stay
-        access.retain(|e| matches!(e.tag, ACL_USER_OBJ | ACL_GROUP_OBJ | ACL_OTHER));
-        default.clear();
-    }
-    if opts.remove_default {
-        default.clear();
-    }
-
     let mut explicit_mask = [false, false];
     let mut touched = [false, false];
-    for &(is_modify, index) in &opts.ops {
-        let spec = if is_modify {
-            &opts.modify[index]
-        } else {
-            &opts.remove[index]
-        };
-        let to_default = spec.default || opts.default;
-        if to_default && !metadata.is_dir() {
-            if strict {
-                return Err(format!("{path}: Only directories can have default ACLs"));
+    let mut default_on_file = false;
+    for op in &opts.ops {
+        let (spec, is_modify) = match op {
+            Op::RemoveAll => {
+                // only the owner, group and other entries stay; the group
+                // keeps what the mask lets it have
+                let mask = access.iter().find(|e| e.tag == ACL_MASK).map(|e| e.perm);
+                access.retain(|e| matches!(e.tag, ACL_USER_OBJ | ACL_GROUP_OBJ | ACL_OTHER));
+                if let Some(mask) = mask {
+                    for e in access.iter_mut().filter(|e| e.tag == ACL_GROUP_OBJ) {
+                        e.perm &= mask;
+                    }
+                }
+                default.clear();
+                continue;
             }
+            Op::RemoveDefault => {
+                default.clear();
+                continue;
+            }
+            Op::Modify(spec) => (spec, true),
+            Op::Remove(spec) => (spec, false),
+        };
+        let to_default = spec.default;
+        if to_default && !metadata.is_dir() {
+            // Removing from a default ACL that is not there changes nothing
+            default_on_file |= is_modify;
             continue;
         }
         let which = usize::from(to_default);
         touched[which] = true;
         let acl = if to_default {
-            if default.is_empty() && is_modify {
-                // A new default ACL starts from the access one
-                default = access
-                    .iter()
-                    .copied()
-                    .filter(|e| matches!(e.tag, ACL_USER_OBJ | ACL_GROUP_OBJ | ACL_OTHER))
-                    .collect();
-            }
             &mut default
         } else {
             &mut access
@@ -379,7 +380,8 @@ fn process(path: &str, opts: &Options, strict: bool) -> Result<(), String> {
     sort_acl(&mut access);
     if touched[1] || default != original_default {
         if !default.is_empty() {
-            // The base entries of a default ACL are always there
+            // The base entries of a default ACL are always there, filled
+            // from the final access ACL
             for (tag, perm) in [(ACL_USER_OBJ, 7), (ACL_GROUP_OBJ, 0), (ACL_OTHER, 0)] {
                 if !default.iter().any(|e| e.tag == tag) {
                     let from_access = access
@@ -406,6 +408,9 @@ fn process(path: &str, opts: &Options, strict: bool) -> Result<(), String> {
     }
     if metadata.is_dir() && default != original_default {
         store_default(path, &default)?;
+    }
+    if default_on_file && strict {
+        return Err(format!("{path}: Only directories can have default ACLs"));
     }
     Ok(())
 }
@@ -487,7 +492,7 @@ impl Walk {
             return 0;
         }
         let mut status = 0;
-        if let Err(message) = process(&path.to_string_lossy(), opts, command_line) {
+        if let Err(message) = process(&path.to_string_lossy(), opts, !self.recursive) {
             eprintln!("{}: {message}", uucore::util_name());
             status = 1;
         }
@@ -517,47 +522,81 @@ impl Walk {
 }
 
 fn collect(matches: &ArgMatches) -> Result<Options, String> {
-    let mut modify = Vec::new();
-    let mut remove = Vec::new();
-    // Remember in which order -m and -x came
-    let mut ordered: Vec<(usize, bool, &String)> = Vec::new();
-    if let (Some(values), Some(indices)) = (
-        matches.get_many::<String>("modify"),
-        matches.indices_of("modify"),
-    ) {
-        ordered.extend(indices.zip(values).map(|(i, v)| (i, true, v)));
+    enum Item<'a> {
+        Modify(&'a String),
+        Remove(&'a String),
+        RemoveAll,
+        RemoveDefault,
+        Default,
     }
-    if let (Some(values), Some(indices)) = (
-        matches.get_many::<String>("remove"),
-        matches.indices_of("remove"),
-    ) {
-        ordered.extend(indices.zip(values).map(|(i, v)| (i, false, v)));
+    let mut items: Vec<(usize, Item)> = Vec::new();
+    for (id, is_modify) in [("modify", true), ("remove", false)] {
+        if let (Some(values), Some(indices)) =
+            (matches.get_many::<String>(id), matches.indices_of(id))
+        {
+            items.extend(indices.zip(values).map(|(i, v)| {
+                (
+                    i,
+                    if is_modify {
+                        Item::Modify(v)
+                    } else {
+                        Item::Remove(v)
+                    },
+                )
+            }));
+        }
     }
-    ordered.sort_by_key(|(i, _, _)| *i);
+    for (id, item) in [
+        ("remove-all", Item::RemoveAll),
+        ("remove-default", Item::RemoveDefault),
+        ("default", Item::Default),
+    ] {
+        if matches.get_flag(id)
+            && let Some(index) = matches.index_of(id)
+        {
+            items.push((index, item));
+        }
+    }
+    items.sort_by_key(|(i, _)| *i);
+
+    // -d only applies to the specifications that come after it
+    let mut default_mode = false;
     let mut ops = Vec::new();
-    for (_, is_modify, text) in ordered {
-        let source = if is_modify {
-            Source::Modify
-        } else {
-            Source::Remove
-        };
-        for spec in parse_spec(text, source)? {
-            if is_modify {
-                ops.push((true, modify.len()));
-                modify.push(spec);
-            } else {
-                ops.push((false, remove.len()));
-                remove.push(spec);
+    for (_, item) in items {
+        let (text, source) = match item {
+            Item::Default => {
+                default_mode = true;
+                continue;
             }
+            Item::RemoveAll => {
+                ops.push(Op::RemoveAll);
+                continue;
+            }
+            Item::RemoveDefault => {
+                ops.push(Op::RemoveDefault);
+                continue;
+            }
+            Item::Modify(text) => (text, Source::Modify),
+            Item::Remove(text) => (text, Source::Remove),
+        };
+        for mut spec in parse_spec(text, source)? {
+            if default_mode {
+                if spec.default {
+                    return Err(format!(
+                        "Option {}: Invalid argument near character 1",
+                        source.option()
+                    ));
+                }
+                spec.default = true;
+            }
+            ops.push(match source {
+                Source::Modify => Op::Modify(spec),
+                Source::Remove => Op::Remove(spec),
+            });
         }
     }
     Ok(Options {
-        modify,
-        remove,
         ops,
-        remove_all: matches.get_flag("remove-all"),
-        remove_default: matches.get_flag("remove-default"),
-        default: matches.get_flag("default"),
         no_mask: matches.get_flag("no-mask"),
         mask: matches.get_flag("mask"),
     })
@@ -582,7 +621,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             return Err(ExitCode::new(2));
         }
     };
-    if opts.ops.is_empty() && !opts.remove_all && !opts.remove_default {
+    if opts.ops.is_empty() {
         eprintln!(
             "Usage: {} [-bkndRLPvh] [{{-m|-x}} acl_spec] [{{-M|-X}} acl_file] file ...\nTry `{} --help' for more information.",
             uucore::util_name(),

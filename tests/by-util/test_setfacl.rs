@@ -307,3 +307,62 @@ fn test_recursive_default_operations_skip_files() {
     assert!(entries(&at.plus("d/x"), DEFAULT).is_none());
     assert!(entries(&at.plus("d"), DEFAULT).is_some());
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_options_apply_in_the_order_given() {
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.touch("f");
+    at.mkdir("d");
+    if !scene.ucmd().args(&["-m", "u:0:r", "f"]).run().succeeded()
+        || xattr::get(at.plus("f"), ACCESS).is_err()
+    {
+        return;
+    }
+    // -b only removes what came before it
+    scene.ucmd().args(&["-b", "-m", "u:0:r", "f"]).succeeds();
+    assert!(entries(&at.plus("f"), ACCESS).is_some());
+    scene.ucmd().args(&["-m", "u:0:r", "-b", "f"]).succeeds();
+    assert!(entries(&at.plus("f"), ACCESS).is_none());
+
+    // -d only changes the specifications after it
+    scene.ucmd().args(&["-m", "u:0:r", "-d", "d"]).succeeds();
+    assert!(entries(&at.plus("d"), ACCESS).is_some());
+    assert!(entries(&at.plus("d"), DEFAULT).is_none());
+    scene.ucmd().args(&["-d", "-m", "u:0:r", "d"]).succeeds();
+    assert!(entries(&at.plus("d"), DEFAULT).is_some());
+    scene
+        .ucmd()
+        .args(&["-d", "-m", "d:u:0:r", "d"])
+        .fails()
+        .code_is(2);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_mask_is_recalculated_without_named_entries() {
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.touch("f");
+    std::fs::set_permissions(at.plus("f"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    if !scene
+        .ucmd()
+        .args(&["-m", "u:0:rwx,g::r,m::rwx", "f"])
+        .run()
+        .succeeded()
+        || xattr::get(at.plus("f"), ACCESS).is_err()
+    {
+        return;
+    }
+    scene.ucmd().args(&["-x", "u:0", "f"]).succeeds();
+    // the mask follows the group entry
+    assert_eq!(
+        std::fs::metadata(at.plus("f"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o640
+    );
+}
