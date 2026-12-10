@@ -9,16 +9,18 @@ use uutests::{new_ucmd, util_name};
 
 #[test]
 fn test_invalid_arg() {
-    new_ucmd!().arg("--definitely-invalid").fails().code_is(1);
+    new_ucmd!().arg("--definitely-invalid").fails().code_is(2);
 }
 
 #[test]
-fn test_basic_output_without_file() {
-    let res = new_ucmd!().succeeds();
-    let stdout = res.no_stderr().stdout_str();
-
-    // getfacl command shows no output if not given a file
-    assert_eq!(stdout.len(), 0);
+fn test_no_file_prints_the_usage() {
+    new_ucmd!()
+        .fails()
+        .code_is(2)
+        .no_stdout()
+        .stderr_contains("Usage: getfacl [-aceEsRLPtpndvh] file ...")
+        .stderr_contains("Try `getfacl --help' for more information.");
+    new_ucmd!().arg("-a").fails().code_is(2).no_stdout();
 }
 
 #[test]
@@ -250,4 +252,75 @@ fn test_missing_file_is_named_and_others_still_listed() {
         .code_is(1)
         .stderr_is("getfacl: missing: No such file or directory\n")
         .stdout_is("user::rw-\ngroup::r--\nother::r--\n\n");
+}
+
+#[test]
+fn test_flags_line_for_special_mode_bits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.touch("plain");
+    at.touch("special");
+    for (mode, flags) in [
+        (0o4755, "s--"),
+        (0o2755, "-s-"),
+        (0o1755, "--t"),
+        (0o7755, "sst"),
+    ] {
+        std::fs::set_permissions(at.plus("special"), std::fs::Permissions::from_mode(mode))
+            .unwrap();
+        scene
+            .ucmd()
+            .arg("special")
+            .succeeds()
+            .stdout_contains(format!("# group: {}\n# flags: {flags}\nuser::", {
+                use std::os::unix::fs::MetadataExt;
+                let gid = std::fs::metadata(at.plus("special")).unwrap().gid();
+                uucore::entries::gid2grp(gid).unwrap_or_else(|_| gid.to_string())
+            }));
+    }
+    scene
+        .ucmd()
+        .arg("plain")
+        .succeeds()
+        .stdout_does_not_contain("# flags:");
+    scene
+        .ucmd()
+        .args(&["-c", "special"])
+        .succeeds()
+        .stdout_does_not_contain("# flags:");
+}
+
+#[test]
+fn test_numeric_owner_and_group() {
+    use std::os::unix::fs::MetadataExt;
+
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.touch("test_file");
+    let metadata = std::fs::metadata(at.plus("test_file")).unwrap();
+    scene
+        .ucmd()
+        .args(&["-n", "test_file"])
+        .succeeds()
+        .stdout_contains(format!(
+            "# owner: {}\n# group: {}\n",
+            metadata.uid(),
+            metadata.gid()
+        ));
+}
+
+#[test]
+fn test_file_names_from_standard_input() {
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.touch("first");
+    at.touch("second");
+    scene
+        .ucmd()
+        .args(&["-c", "-"])
+        .pipe_in("first\n\nsecond\n")
+        .succeeds()
+        .stdout_matches(&regex::Regex::new(r"(?s)^user::.*\n\nuser::.*\n\n$").unwrap());
 }
