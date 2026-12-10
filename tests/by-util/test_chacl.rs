@@ -85,3 +85,29 @@ mod linux {
         ucmd.args(&["-B", "f"]).succeeds();
     }
 }
+
+#[cfg(target_os = "linux")]
+mod errors {
+    use uutests::new_ucmd;
+
+    #[test]
+    fn test_exit_code_counts_errors() {
+        new_ucmd!()
+            .args(&["-l", "n1", "n2", "n3"])
+            .fails()
+            .code_is(3);
+    }
+
+    #[test]
+    fn test_remove_all_tries_both() {
+        new_ucmd!().args(&["-B", "nosuch"]).fails().code_is(2);
+    }
+
+    #[test]
+    fn test_remove_default_message() {
+        new_ucmd!()
+            .args(&["-D", "nosuch"])
+            .fails()
+            .stderr_contains("error removing default acl on \"nosuch\"");
+    }
+}

@@ -275,7 +275,7 @@ fn remove_attribute(path: &str, name: &str, what: &str) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(e) if e.raw_os_error() == Some(ENODATA) => Ok(()),
         Err(e) => Err(format!(
-            "cannot remove {what} ACL on '{path}': {}",
+            "error removing {what} acl on \"{path}\": {}",
             errno_text(&e)
         )),
     }
@@ -334,7 +334,7 @@ enum Action {
     SetRecursive(Vec<Entry>),
 }
 
-fn run(action: &Action, path: &str) -> Result<(), String> {
+fn run_one(action: &Action, path: &str) -> Result<(), String> {
     match action {
         Action::Set { access, default } => {
             if let Some(access) = access {
@@ -362,33 +362,52 @@ fn run(action: &Action, path: &str) -> Result<(), String> {
             set_access(path, &base)
         }
         Action::RemoveDefault => remove_attribute(path, ACL_DEFAULT_XATTR, "default"),
-        Action::RemoveAll => {
-            run(&Action::RemoveAccess, path)?;
-            remove_attribute(path, ACL_DEFAULT_XATTR, "default")
-        }
         Action::List => list(path),
+        // handled by `run`
+        Action::RemoveAll | Action::SetRecursive(_) => Ok(()),
+    }
+}
+
+/// Runs the action on a path and returns the number of failures; each one is
+/// reported, and the work goes on after it, like the reference does.
+fn run(action: &Action, path: &str) -> u32 {
+    let mut errors = 0;
+    let mut report = |result: Result<(), String>| {
+        if let Err(message) = result {
+            eprintln!("chacl: {message}");
+            errors += 1;
+        }
+    };
+    match action {
+        Action::RemoveAll => {
+            report(run_one(&Action::RemoveAccess, path));
+            report(run_one(&Action::RemoveDefault, path));
+        }
         Action::SetRecursive(acl) => {
-            set_access(path, acl)?;
-            if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
-                let mut children: Vec<_> = fs::read_dir(path)
-                    .map_err(|e| {
-                        format!("cannot set access acl on \"{path}\": {}", errno_text(&e))
-                    })?
-                    .flatten()
-                    .map(|e| e.path())
-                    .collect();
-                children.sort();
-                for child in children {
-                    // symbolic links met on the way are not followed
-                    if fs::symlink_metadata(&child).is_ok_and(|m| m.file_type().is_symlink()) {
-                        continue;
+            report(set_access(path, acl));
+            // a link given on the command line is followed
+            if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+                match fs::read_dir(path) {
+                    Err(e) => report(Err(format!("opendir failed: {}", errno_text(&e)))),
+                    Ok(entries) => {
+                        let mut children: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+                        children.sort();
+                        for child in children {
+                            // symbolic links met on the way are not followed
+                            if fs::symlink_metadata(&child)
+                                .is_ok_and(|m| m.file_type().is_symlink())
+                            {
+                                continue;
+                            }
+                            errors += run(action, &child.to_string_lossy());
+                        }
                     }
-                    run(action, &child.to_string_lossy())?;
                 }
             }
-            Ok(())
         }
+        _ => report(run_one(action, path)),
     }
+    errors
 }
 
 fn usage_error() -> Box<dyn uucore::error::UError> {
@@ -448,13 +467,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
 
     let mut status = 0;
     for path in paths {
-        if let Err(message) = run(&action, path) {
-            eprintln!("chacl: {message}");
-            status = 1;
-        }
+        status += run(&action, path);
     }
     if status != 0 {
-        return Err(ExitCode::new(status));
+        return Err(ExitCode::new(i32::try_from(status).unwrap_or(i32::MAX)));
     }
     Ok(())
 }
