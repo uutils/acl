@@ -5,8 +5,9 @@
 
 use clap::{Arg, ArgAction, ArgMatches, Command, crate_version};
 use std::fs::{self, Metadata};
+use std::io::BufRead;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use uucore::error::{FromIo, UResult};
+use uucore::error::{ExitCode, FromIo, UResult};
 use uucore::show;
 use uzers::{get_group_by_gid, get_user_by_uid};
 
@@ -29,6 +30,7 @@ struct Config {
     show_default: bool,
     effective: Effective,
     absolute_names: bool,
+    numeric: bool,
 }
 
 impl Config {
@@ -57,6 +59,7 @@ impl Config {
             show_default: default || !access,
             effective,
             absolute_names: matches.get_flag("absolute-names"),
+            numeric: matches.get_flag("numeric"),
         }
     }
 }
@@ -129,28 +132,34 @@ fn perm_string(perm: u16) -> String {
     )
 }
 
-fn user_name(uid: u32) -> String {
+fn user_name(uid: u32, numeric: bool) -> String {
+    if numeric {
+        return uid.to_string();
+    }
     get_user_by_uid(uid).map_or_else(
         || uid.to_string(),
         |u| u.name().to_string_lossy().into_owned(),
     )
 }
 
-fn group_name(gid: u32) -> String {
+fn group_name(gid: u32, numeric: bool) -> String {
+    if numeric {
+        return gid.to_string();
+    }
     get_group_by_gid(gid).map_or_else(
         || gid.to_string(),
         |g| g.name().to_string_lossy().into_owned(),
     )
 }
 
-fn print_acl(entries: &[AclEntry], prefix: &str, effective: Effective) {
+fn print_acl(entries: &[AclEntry], prefix: &str, effective: Effective, numeric: bool) {
     let mask = entries.iter().find(|e| e.tag == ACL_MASK).map(|e| e.perm);
     for entry in entries {
         let (kind, qualifier) = match entry.tag {
             ACL_USER_OBJ => ("user", String::new()),
-            ACL_USER => ("user", user_name(entry.id)),
+            ACL_USER => ("user", user_name(entry.id, numeric)),
             ACL_GROUP_OBJ => ("group", String::new()),
-            ACL_GROUP => ("group", group_name(entry.id)),
+            ACL_GROUP => ("group", group_name(entry.id, numeric)),
             ACL_MASK => ("mask", String::new()),
             ACL_OTHER => ("other", String::new()),
             _ => continue,
@@ -198,20 +207,22 @@ fn display_name<'a>(file_path: &'a str, config: &Config, warned: &mut bool) -> &
     if name.is_empty() { "." } else { name }
 }
 
-fn print_header(file_path: &str, metadata: &Metadata) -> std::io::Result<()> {
-    // Fetching owner and group names
-    let owner = get_user_by_uid(metadata.uid())
-        .map(|u| u.name().to_string_lossy().into_owned())
-        .unwrap_or_else(|| "unknown".to_string());
-    let group = get_group_by_gid(metadata.gid())
-        .map(|g| g.name().to_string_lossy().into_owned())
-        .unwrap_or_else(|| "unknown".to_string());
-
+fn print_header(file_path: &str, metadata: &Metadata, numeric: bool) {
     println!("# file: {file_path}");
-    println!("# owner: {owner}");
-    println!("# group: {group}");
+    println!("# owner: {}", user_name(metadata.uid(), numeric));
+    println!("# group: {}", group_name(metadata.gid(), numeric));
 
-    Ok(())
+    // The set-user-ID, set-group-ID and sticky bits are shown when one is set
+    let mode = metadata.permissions().mode();
+    if mode & 0o7000 != 0 {
+        let flag = |bit, c| if mode & bit != 0 { c } else { '-' };
+        println!(
+            "# flags: {}{}{}",
+            flag(0o4000, 's'),
+            flag(0o2000, 's'),
+            flag(0o1000, 't')
+        );
+    }
 }
 
 fn print_output(
@@ -222,13 +233,13 @@ fn print_output(
 ) -> std::io::Result<()> {
     // Print header unless omitted
     if !config.omit_header {
-        print_header(name, metadata)?;
+        print_header(name, metadata, config.numeric);
     }
 
     if config.show_access {
         let acl = read_acl(file_path, ACL_ACCESS_XATTR)
             .unwrap_or_else(|| acl_from_mode(metadata.permissions().mode()));
-        print_acl(&acl, "", config.effective);
+        print_acl(&acl, "", config.effective, config.numeric);
     }
 
     if config.show_default
@@ -237,35 +248,60 @@ fn print_output(
     {
         // Without the access ACL next to them, the entries need no prefix
         let prefix = if config.show_access { "default:" } else { "" };
-        print_acl(&acl, prefix, config.effective);
+        print_acl(&acl, prefix, config.effective, config.numeric);
     }
 
     Ok(())
 }
 
+const USAGE_HINT: &str =
+    "Usage: getfacl [-aceEsRLPtpndvh] file ...\nTry `getfacl --help' for more information.";
+
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
-    let matches = uu_app().try_get_matches_from(args)?;
+    // Usage errors exit with 2, like the reference
+    let matches = match uu_app().try_get_matches_from(args) {
+        Ok(matches) => matches,
+        Err(e) if e.exit_code() == 0 => return Err(e.into()),
+        Err(e) => {
+            e.print()?;
+            return Err(ExitCode::new(2));
+        }
+    };
 
     // Parse configuration from command-line arguments
     let config = Config::from_matches(&matches);
     let mut warned_absolute = false;
 
-    // Handle file arguments
-    if let Some(files) = matches.get_many::<String>("file") {
-        for file in files {
-            let metadata = match fs::metadata(file) {
-                Ok(metadata) => metadata,
-                Err(e) => {
-                    show!(e.map_err_context(|| file.clone()));
-                    continue;
-                }
-            };
+    let Some(files) = matches.get_many::<String>("file") else {
+        eprintln!("{USAGE_HINT}");
+        return Err(ExitCode::new(2));
+    };
 
-            let name = display_name(file, &config, &mut warned_absolute);
-            print_output(file, name, &config, &metadata)?;
-            println!();
+    // A lone `-` reads the file names from the standard input, one per line
+    let mut names: Vec<String> = Vec::new();
+    for file in files {
+        if file == "-" {
+            for line in std::io::stdin().lock().lines() {
+                names.push(line?);
+            }
+        } else {
+            names.push(file.clone());
         }
+    }
+
+    for file in &names {
+        let metadata = match fs::metadata(file) {
+            Ok(metadata) => metadata,
+            Err(e) => {
+                show!(e.map_err_context(|| file.clone()));
+                continue;
+            }
+        };
+
+        let name = display_name(file, &config, &mut warned_absolute);
+        print_output(file, name, &config, &metadata)?;
+        println!();
     }
 
     Ok(())
