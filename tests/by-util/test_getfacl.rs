@@ -320,7 +320,7 @@ fn test_file_names_from_standard_input() {
     scene
         .ucmd()
         .args(&["-c", "-"])
-        .pipe_in("first\nsecond\n")
+        .pipe_in("first\n\nsecond\n")
         .succeeds()
         .stdout_matches(&regex::Regex::new(r"(?s)^user::.*\n\nuser::.*\n\n$").unwrap());
 }

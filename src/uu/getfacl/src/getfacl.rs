@@ -283,7 +283,11 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     for file in files {
         if file == "-" {
             for line in std::io::stdin().lock().lines() {
-                names.push(line?);
+                let line = line?;
+                // empty lines are skipped
+                if !line.is_empty() {
+                    names.push(line);
+                }
             }
         } else {
             names.push(file.clone());
