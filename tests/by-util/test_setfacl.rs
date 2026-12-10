@@ -3,6 +3,7 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
+use std::os::unix::fs::PermissionsExt;
 use uutests::util::TestScenario;
 use uutests::{new_ucmd, util_name};
 
@@ -210,4 +211,99 @@ fn test_recursive_skips_symlinks_unless_logical() {
     assert_eq!(mode("outside"), 7);
 }
 
-use std::os::unix::fs::PermissionsExt;
+#[test]
+#[cfg(target_os = "linux")]
+fn test_unchanged_acls_and_masks_are_left_alone() {
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.touch("f");
+    at.mkdir("d");
+    if !scene
+        .ucmd()
+        .args(&["-m", "u:0:rwx,m::r", "f"])
+        .run()
+        .succeeded()
+        || xattr::get(at.plus("f"), ACCESS).is_err()
+    {
+        return;
+    }
+    // -k does not touch the access ACL, the restrictive mask stays
+    let before = entries(&at.plus("f"), ACCESS).unwrap();
+    scene.ucmd().args(&["-k", "f"]).succeeds();
+    assert_eq!(entries(&at.plus("f"), ACCESS).unwrap(), before);
+
+    // removing the last named entry keeps the mask
+    scene.ucmd().args(&["-x", "u:0", "f"]).succeeds();
+    assert!(
+        entries(&at.plus("f"), ACCESS)
+            .unwrap()
+            .iter()
+            .any(|e| e.0 == 0x10)
+    );
+
+    // an explicit default mask survives a change of the access ACL
+    scene
+        .ucmd()
+        .args(&["-m", "d:u:0:rx,d:m::rwx", "d"])
+        .succeeds();
+    scene.ucmd().args(&["-m", "u:0:r", "d"]).succeeds();
+    assert!(
+        entries(&at.plus("d"), DEFAULT)
+            .unwrap()
+            .contains(&(0x10, 7, NO_ID))
+    );
+
+    // a default ACL with only the base entries is still a default ACL
+    scene.ucmd().args(&["-k", "d"]).succeeds();
+    scene.ucmd().args(&["-m", "d:u::rx", "d"]).succeeds();
+    assert_eq!(entries(&at.plus("d"), DEFAULT).unwrap().len(), 3);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_remove_all_keeps_the_group_entry() {
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.touch("f");
+    std::fs::set_permissions(at.plus("f"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    if !scene
+        .ucmd()
+        .args(&["-m", "u:0:rw,g::r,m::rw", "f"])
+        .run()
+        .succeeded()
+        || xattr::get(at.plus("f"), ACCESS).is_err()
+    {
+        return;
+    }
+    scene.ucmd().args(&["-b", "f"]).succeeds();
+    // the group keeps r--, not the permissions of the mask
+    assert_eq!(
+        std::fs::metadata(at.plus("f"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o640
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_recursive_default_operations_skip_files() {
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    at.mkdir("d");
+    at.touch("d/x");
+    let result = scene
+        .ucmd()
+        .args(&["-R", "-m", "u:0:r,d:u:0:rx", "d"])
+        .run();
+    if !result.succeeded() {
+        // no POSIX ACL support here
+        result.stderr_does_not_contain("Only directories");
+        return;
+    }
+    assert!(entries(&at.plus("d/x"), ACCESS).is_some());
+    assert!(entries(&at.plus("d/x"), DEFAULT).is_none());
+    assert!(entries(&at.plus("d"), DEFAULT).is_some());
+}
